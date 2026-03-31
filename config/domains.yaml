@@ -1,0 +1,40 @@
+domains:
+  - domain: example.com
+    ports: [443]
+    check_subdomains: [www, api, mail, status]
+    owner: platform-team
+    renewal_method: acme-dns
+    github_repo: org/example-platform
+    notes: "Primary public domain — auto-renew via Route53 DNS challenge"
+
+  - domain: app.example.io
+    ports: [443, 8443]
+    check_subdomains: [staging, canary]
+    owner: product-team
+    renewal_method: acme-http
+    github_repo: org/example-app
+    notes: "Product app — HTTP challenge via nginx webroot"
+
+  - domain: api.internal.example.com
+    ports: [443]
+    check_subdomains: []
+    owner: backend-team
+    renewal_method: manual
+    github_repo: org/example-infra
+    notes: "Internal API — uses commercial cert from DigiCert, manual renewal required"
+
+  - domain: admin.example.com
+    ports: [443]
+    check_subdomains: []
+    owner: security-team
+    renewal_method: manual
+    github_repo: org/example-infra
+    notes: "Admin panel — EV certificate, requires identity verification"
+
+  - domain: cdn.example.net
+    ports: [443]
+    check_subdomains: [assets, media]
+    owner: platform-team
+    renewal_method: acme-dns
+    github_repo: org/example-platform
+    notes: "CDN domain — managed through Cloudflare DNS challenge"

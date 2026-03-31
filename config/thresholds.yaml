@@ -1,0 +1,22 @@
+alert_thresholds:
+  critical: 7       # days — escalate immediately, page on-call
+  warning: 14       # days — create GitHub issue, notify owner
+  notice: 30        # days — include in daily alert, plan renewal
+
+auto_renew_threshold: 30      # days remaining when auto-renew triggers
+escalation_threshold: 7       # days remaining when manual escalation required
+min_validity_after_renewal: 60  # days — alert if new cert is shorter than this
+
+scan:
+  timeout_secs: 10            # per-domain openssl connect timeout
+  dig_timeout_secs: 5         # per-domain DNS query timeout
+  parallel_workers: 10        # concurrent domain scans
+
+renewal_cooldown_days: 60     # don't renew certs renewed within this window
+
+github:
+  org: org
+  repo: example-infra
+  cert_label: cert-management
+  escalation_label: cert-escalation
+  default_assignee: platform-team

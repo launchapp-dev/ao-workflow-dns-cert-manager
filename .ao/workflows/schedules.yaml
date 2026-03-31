@@ -1,0 +1,15 @@
+schedules:
+  - id: daily-cert-audit
+    cron: "0 6 * * *"
+    workflow_ref: cert-audit
+    enabled: true
+
+  - id: weekly-health-dashboard
+    cron: "0 8 * * 1"
+    workflow_ref: weekly-dashboard
+    enabled: true
+
+  - id: monthly-full-audit
+    cron: "0 9 1 * *"
+    workflow_ref: monthly-full-audit
+    enabled: true

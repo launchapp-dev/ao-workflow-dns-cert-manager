@@ -1,0 +1,301 @@
+phases:
+
+  # ─── cert-audit workflow phases ───────────────────────────────────────────
+
+  scan-certificates:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "scripts/scan-certs.sh"]
+      cwd_mode: project_root
+      timeout_secs: 300
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  analyze-certs:
+    mode: agent
+    agent: cert-auditor
+    directive: |
+      Read all files in data/scan-results/ — these are raw openssl and dig outputs from the scanner.
+      For each domain scanned:
+        1. Parse the openssl output to extract: CN, SANs, issuer, notBefore, notAfter, serial, key algorithm
+        2. Parse the dig output to validate DNS records are consistent
+        3. Calculate days remaining until expiry from today's date
+        4. Classify the certificate status
+        5. Check for any chain issues or revocation indicators in the openssl output
+
+      Write the complete inventory to data/inventory/cert-inventory.json with this structure:
+      {
+        "generated_at": "<ISO8601>",
+        "domains": [
+          {
+            "domain": "example.com",
+            "status": "expiring-soon",
+            "expiry_date": "2026-04-15T00:00:00Z",
+            "days_remaining": 15,
+            "issuer": "Let's Encrypt",
+            "serial": "...",
+            "sans": ["example.com", "www.example.com"],
+            "key_algorithm": "RSA 2048",
+            "owner": "platform-team",
+            "renewal_method": "acme-dns",
+            "dns_valid": true,
+            "dns_issues": []
+          }
+        ],
+        "summary": {
+          "total": 0,
+          "valid": 0,
+          "expiring_soon": 0,
+          "expiring_critical": 0,
+          "expired": 0,
+          "error": 0
+        }
+      }
+
+      Output your decision:
+      - verdict: "all-healthy" if no certs expire within 30 days
+      - verdict: "action-needed" if any certs are expiring-soon, expiring-critical, expired, or error
+      - domains_at_risk: list of domain names needing attention
+      - reasoning: brief explanation of findings
+    decision_contract:
+      required_fields: [verdict, domains_at_risk, reasoning]
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  plan-renewals:
+    mode: agent
+    agent: renewal-manager
+    directive: |
+      Read data/inventory/cert-inventory.json — focus on domains with status:
+      expiring-soon, expiring-critical, expired, or error.
+
+      Also read config/domains.yaml for renewal_method and owner info,
+      and data/renewals/history.json for recent renewal history (avoid re-renewing within 60 days).
+
+      For each at-risk domain, decide the renewal action:
+      - auto-renew: ACME-managed cert with 7–30 days remaining
+      - manual-review: commercial CA, or extended-validation, or <7 days with complications
+      - escalate: expires in <7 days and cannot be auto-renewed
+
+      Write data/renewals/pending.json:
+      {
+        "generated_at": "<ISO8601>",
+        "renewals": [
+          {
+            "domain": "example.com",
+            "action": "auto-renew",
+            "priority": "high",
+            "deadline": "<ISO8601>",
+            "days_remaining": 12,
+            "renewal_method": "acme-dns",
+            "command": "certbot renew --cert-name example.com --dns-route53",
+            "github_issue_url": null,
+            "owner": "platform-team"
+          }
+        ]
+      }
+
+      For manual-review items: create a GitHub issue in the repo with label "cert-management".
+      For auto-renew items: write shell scripts to scripts/auto-renew-<domain>.sh.
+
+      Output your decision:
+      - verdict: "renewals-planned" if all at-risk domains have a clear path
+      - verdict: "escalation-needed" if any domain expires in <7 days without an auto-renew path
+      - renewal_count: number of renewals planned
+      - escalation_count: number needing immediate human intervention
+      - reasoning: summary of decisions made
+    decision_contract:
+      required_fields: [verdict, renewal_count, escalation_count, reasoning]
+    capabilities:
+      mutates_state: true
+      writes_files: true
+      requires_commit: false
+
+  generate-daily-alert:
+    mode: agent
+    agent: dashboard-generator
+    directive: |
+      Read data/inventory/cert-inventory.json and data/renewals/pending.json.
+
+      Produce a daily alert report at reports/daily-alert.md.
+      The report must include:
+      1. Header with last-updated timestamp and overall health emoji (✅/⚠️/🔴)
+      2. CRITICAL section: certs expiring in ≤7 days (if any)
+      3. WARNING section: certs expiring in 8–14 days
+      4. NOTICE section: certs expiring in 15–30 days
+      5. Renewal actions section: list of planned renewals from pending.json
+      6. All-clear note if no certs need attention
+
+      Format each cert entry as a table row with: domain | status | days remaining | owner | action.
+      Include GitHub issue links where available from pending.json.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ─── cert-renew workflow phases ───────────────────────────────────────────
+
+  execute-renewal:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "scripts/renew-cert.sh {{dispatch_input}}"]
+      cwd_mode: project_root
+      timeout_secs: 600
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    retry_policy:
+      max_attempts: 2
+      backoff_secs: 30
+
+  post-renewal-scan:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "scripts/verify-cert.sh {{dispatch_input}}"]
+      cwd_mode: project_root
+      timeout_secs: 120
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  verify-deployment:
+    mode: agent
+    agent: deployment-verifier
+    directive: |
+      A certificate renewal was just executed. Read the post-renewal scan output from
+      data/scan-results/post-renewal/ — files are named by domain (e.g., example.com.txt).
+
+      Also read data/renewals/history.json to get the previous serial number for this domain
+      so you can confirm the new cert is actually different.
+
+      Perform all verification checks:
+      1. New serial number differs from previous
+      2. New expiry is at least 60 days in the future
+      3. SANs match what's in config/domains.yaml for this domain
+      4. DNS records are propagating correctly (dig output shows expected values)
+      5. HTTPS endpoint returns 2xx/3xx status
+
+      If any check fails, clearly list what failed and why.
+
+      Output your decision:
+      - verdict: "verified" if all 5 checks pass
+      - verdict: "failed" if any check fails
+      - domain: the domain that was verified
+      - details: specific pass/fail for each check
+      - new_expiry: ISO8601 date of the new cert's expiry
+    decision_contract:
+      required_fields: [verdict, domain, details]
+    capabilities:
+      mutates_state: false
+      writes_files: false
+
+  update-inventory:
+    mode: agent
+    agent: cert-auditor
+    directive: |
+      A certificate was successfully renewed and verified. Update the inventory:
+
+      1. Read data/inventory/cert-inventory.json
+      2. Find the entry for the domain that was just renewed (from data/scan-results/post-renewal/)
+      3. Update its entry with the new expiry, serial number, and status: "valid"
+      4. Write the updated inventory back to data/inventory/cert-inventory.json
+
+      Also update data/renewals/history.json — append an entry:
+      {
+        "domain": "...",
+        "renewed_at": "<ISO8601>",
+        "new_expiry": "<ISO8601>",
+        "new_serial": "...",
+        "method": "auto-renew | manual",
+        "triggered_by": "scheduled | manual"
+      }
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ─── weekly-dashboard workflow phases ─────────────────────────────────────
+
+  collect-metrics:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "scripts/scan-certs.sh && cp -r data/scan-results data/scan-results-weekly-$(date +%Y%m%d)"]
+      cwd_mode: project_root
+      timeout_secs: 300
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  generate-weekly-dashboard:
+    mode: agent
+    agent: dashboard-generator
+    directive: |
+      Produce the weekly certificate health dashboard at reports/weekly-dashboard.md.
+
+      Read:
+      - data/inventory/cert-inventory.json (re-analyze after fresh scan)
+      - data/renewals/history.json (renewals in the last 7 days)
+      - data/metrics/weekly-trends.json (historical cert counts, if exists)
+
+      The dashboard must include:
+      1. Executive summary: total certs, health score (% valid), renewals this week
+      2. Full cert inventory table sorted by days-remaining (soonest first):
+         | Domain | Status | Expiry | Days Left | Issuer | Owner | Last Renewed |
+      3. Upcoming renewals in the next 30 days
+      4. Renewals completed this week with outcomes
+      5. Cert count trends (append this week's data to weekly-trends.json)
+      6. Risk summary: any domains with recurring failures, unusual issuers, short validity periods
+
+      Then re-run the cert-auditor analysis on the fresh scan data to update cert-inventory.json
+      with the latest status for each domain.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ─── monthly-full-audit workflow phases ───────────────────────────────────
+
+  deep-scan:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "scripts/scan-certs.sh --deep --output-dir data/deep-scan-results"]
+      cwd_mode: project_root
+      timeout_secs: 600
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  audit-report:
+    mode: agent
+    agent: cert-auditor
+    directive: |
+      Perform the monthly full audit. Read all output from data/deep-scan-results/ which includes:
+      - Full certificate chain validation (openssl verify)
+      - TLS protocol version negotiation results
+      - Cipher suite listings
+      - DNS audit for all record types (A, AAAA, CNAME, CAA, TXT, MX)
+
+      Produce reports/monthly-audit.md with:
+      1. Executive summary with overall infrastructure TLS posture grade (A/B/C/D/F)
+      2. Certificate inventory status (same as weekly but with full chain details)
+      3. Security findings:
+         - Weak TLS versions in use (TLSv1.0, TLSv1.1 = fail)
+         - Weak cipher suites (RC4, 3DES, NULL = critical)
+         - Short key lengths (RSA <2048, ECDSA <256 = warning)
+         - Missing CAA records (warning)
+         - Self-signed certificates (fail)
+      4. DNS configuration audit:
+         - Missing or incorrect CAA records
+         - Wildcard cert usage and DNS alignment
+         - Propagation inconsistencies
+      5. Renewal history analysis: certs renewed in last 30 days, failure rate
+      6. Recommendations table: priority | domain | issue | recommended action
+
+      This report is for security and compliance review — be thorough and specific.
+    capabilities:
+      mutates_state: true
+      writes_files: true
